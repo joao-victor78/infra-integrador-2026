@@ -38,3 +38,24 @@ BEGIN
   END IF;
 END $$;
 ```
+
+## `financeiro.vw_pub_cobrancas_v2`
+
+As mesmas colunas e o mesmo filtro de `vw_pub_cobrancas` (sem as canceladas), mais a classificação
+gerencial e quem vendeu, para relatórios de receita por categoria, centro de custo e vendedor.
+`vw_pub_cobrancas` continua igual: quem já a usa não precisa mudar nada.
+
+| Coluna | Tipo | Descrição |
+|---|---|---|
+| *(todas as de `vw_pub_cobrancas`)* | | |
+| `categoria_id` | `uuid` | Categoria de receita do plano de categorias do Financeiro, quando houver |
+| `categoria` | `varchar(80)` | Nome da categoria (cadastro do Financeiro) |
+| `centro_custo_id` | `uuid` | Centro de custo, quando houver |
+| `vendedor_id` | `uuid` | Usuário vendedor (identity), quando informado |
+| `parceiro_id` | `uuid` | Empresa parceira (CRM), quando informada |
+| `valor_variavel` | `numeric(15,2)` | Parte do valor que é consumo excedente ou adicional; não entra no MRR |
+
+**Quem pode ler:** `usr_chamados` (motor de relatórios).
+
+**Concedido na migration** `V2__financeiro_completo.sql`, rodando como `own_financeiro`, com o mesmo
+`DO $$ ... IF EXISTS (usr_chamados) ... $$` da view anterior.

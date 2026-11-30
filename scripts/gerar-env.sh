@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cria o .env a partir do .env.example, com senhas aleatórias, uma chave RS256 nova e a chave
-# AES que cifra os segredos do segundo fator.
+# AES que cifra os segredos do segundo fator e a do Financeiro (segredos dos webhooks de saída).
 # Uso: scripts/gerar-env.sh [--staging] [--forcar]
 # No Windows, rode pelo Git Bash, que já traz openssl e base64.
 set -euo pipefail
@@ -41,6 +41,8 @@ while IFS= read -r linha || [[ -n "$linha" ]]; do
     echo "IDENTITY_JWT_CHAVE_PRIVADA=$chave"
   elif [[ "$linha" == IDENTITY_SEGUNDO_FATOR_CHAVE=* ]]; then
     echo "IDENTITY_SEGUNDO_FATOR_CHAVE=$(openssl rand -base64 32)"
+  elif [[ "$linha" == FINANCEIRO_CHAVE_CRIPTOGRAFIA=* ]]; then
+    echo "FINANCEIRO_CHAVE_CRIPTOGRAFIA=$(openssl rand -base64 32)"
   elif [[ "$modo_staging" == true && "$linha" == IDENTITY_PERFIL=* ]]; then
     echo "IDENTITY_PERFIL="
   elif [[ "$modo_staging" == true && "$linha" == PLATAFORMA_DOMINIO=* ]]; then
