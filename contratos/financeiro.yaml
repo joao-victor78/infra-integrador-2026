@@ -1,8 +1,10 @@
 openapi: 3.1.0
 info:
   title: Financeiro — Módulo
-  version: 0.4.0
-  summary: Contas a receber e a pagar, cobrança recorrente, pagamentos, régua, inadimplência, MRR e auditoria.
+  version: 0.5.0
+  summary: >-
+    Contas a receber e a pagar, recorrência com consumo, pagamentos, régua, inadimplência, MRR,
+    conciliação, comissões, fluxo de caixa, DRE, notas fiscais, contabilidade, portal do cliente e auditoria.
   description: |
     API do módulo Financeiro (código `financeiro`, Grupo 8) do Projeto Integrador 2026.
 
@@ -11,8 +13,14 @@ info:
     via JWKS, `tenant_id` sempre do claim do token (com token de serviço, do cabeçalho `X-Tenant-Id`),
     listagem paginada (máx. 100), e registro de outro tenant respondendo 404 (nunca 403).
 
-    Escopo: Fase 2 da EOR v1.0 (Especificação de Requisitos do Financeiro) — RF-01 a RF-13.
-    Contabilidade, Comissões e Conciliação ficam fora (PD-1, PD-6, §32).
+    Escopo: EOR v1.0 (RF-01 a RF-13) e a parte financeira do Prompt Mestre que faltava: cadastros
+    (§23, §25), DRE e fluxo de caixa (§23, §74), consumo, excedentes, adicionais e reajuste (§26, §69),
+    cartão recorrente e provedor Asaas (§27, §28), conciliação OFX (§32), comissões (§71), notas
+    fiscais e fechamento contábil (§33–§37), portal do cliente (§46) e webhooks de saída (§91).
+
+    Cada operação traz a permissão exigida em `x-permissao` (e no texto "Exige ..."), tirada do
+    próprio código: o teste ContratoOpenApiTest do módulo falha se uma rota do código não estiver
+    aqui, ou o contrário.
 
     Valores monetários com no máximo 2 casas decimais: acima disso a API responde 400 com
     `PRECISAO_EXCEDIDA` e nada é gravado (RN-07). Percentuais em pontos (12.5 = 12,5%).
@@ -22,8 +30,17 @@ info:
     para a ficha do CRM (§10.4), com a permissão fraca `financeiro.cobranca.ver_resumo` (§9.3) e
     versão em lote (§9.4).
 
-    Superfície pública: o webhook do provedor de pagamento fica sob `/public/financeiro/**`, único
-    prefixo dispensado de token no gateway (§12.6).
+    Superfície pública, sob `/public/financeiro/**`, único prefixo dispensado de token no gateway
+    (§12.6), com limite de requisições por IP (429): os webhooks dos provedores de pagamento (validados
+    pela assinatura) e o portal do cliente (validado pelo token do link, no cabeçalho `X-Portal-Token`).
+
+    Mudanças da 0.5.0 (tudo aditivo: nenhuma rota, campo ou código de erro da 0.4.0 mudou): as rotas
+    das seções acima; editar e cancelar conta a pagar (§25), com permissões novas
+    `financeiro.contapagar.editar` e `financeiro.contapagar.excluir`; `ordenar` em recorrências e
+    auditoria; campos novos no fim de Cobranca, ContaPagar, PagamentoSolicitado, RegraRecorrencia,
+    ItemRecorrencia e DashboardFinanceiro; pagamento confirmado acima do saldo guarda a diferença em
+    `valorExcedente` em vez de deixar a cobrança com valor pago maior que o devido; PIX e boleto
+    vencidos passam a EXPIRADO sozinhos; webhooks de saída na seção `webhooks`.
 
     Mudanças da 0.4.0 (alinhamento à EOR v1.0): baixa manual de cobrança (RF-12), registro do
     pagamento de conta a pagar (RF-02), consulta da auditoria (RF-13), histórico de pagamentos,
@@ -65,6 +82,28 @@ tags:
     description: MRR decomposto e indicadores da home do financeiro (RF-08)
   - name: auditoria
     description: Quem alterou o quê (RF-13)
+  - name: cadastros
+    description: Plano de categorias, centros de custo e contas bancárias (§23, §25)
+  - name: gerencial
+    description: Fluxo de caixa realizado e previsto e DRE gerencial (§23, §74)
+  - name: relatorios
+    description: Exportação dos relatórios gerenciais em CSV, XLSX e PDF (§78)
+  - name: conciliacao
+    description: Extratos OFX, conciliação automática e manual (§32)
+  - name: comissoes
+    description: Regras e apuração de comissões de vendedor, SDR e parceiro (§71)
+  - name: notas-fiscais
+    description: Notas fiscais emitidas e recebidas, ligadas a cobranças e contas a pagar (§35)
+  - name: contabilidade
+    description: Fechamento contábil, lançamentos, exportação e portal da contabilidade (§33–§37)
+  - name: documentos
+    description: Biblioteca de documentos em disco ou S3 (§95, §96)
+  - name: configuracoes
+    description: Configurações do tenant, como juros e multa automáticos (§24)
+  - name: webhooks-saida
+    description: Webhooks de saída assinados com HMAC-SHA256 para sistemas do cliente (§91)
+  - name: portal
+    description: Portal do cliente por link, sem login — cobranças, PIX e boleto (§46)
 
 security:
   - bearerJwt: []
@@ -600,7 +639,8 @@ paths:
 
         O tenant nunca vem do payload: é o da cobrança citada (RN-26). Idempotente por `eventoId`:
         reenvio responde 200 sem criar pagamento (RN-28). Confirmado igual ao saldo leva a PAGO,
-        menor leva a PARCIAL (RN-29). Publica `financeiro.pagamento.confirmado` ou
+        menor leva a PARCIAL (RN-29); maior leva a PAGO e a diferença fica em `valorExcedente` do
+        pagamento, sem gerar comissão (0.5.0). Publica `financeiro.pagamento.confirmado` ou
         `financeiro.pagamento.falhou` (também para estorno) depois do commit. A resposta não devolve
         dado de negócio.
       requestBody:
@@ -634,6 +674,71 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Envelope' }
 
+  /public/financeiro/webhooks/asaas:
+    post:
+      tags: [webhooks]
+      operationId: receberWebhookAsaas
+      summary: Callback do Asaas (só com PROVEDOR_PAGAMENTO=asaas)
+      security: []
+      description: |
+        Existe só quando o adaptador real Asaas está ligado (`PROVEDOR_PAGAMENTO=asaas`, §28). O Asaas
+        manda o token configurado no painel no cabeçalho `asaas-access-token`, comparado em tempo
+        constante com `ASAAS_TOKEN_WEBHOOK` antes de qualquer processamento.
+
+        O corpo é o formato do Asaas (`event`, `payment.externalReference = cobrancaId|pagamentoId`,
+        `payment.value`, `payment.paymentDate`). Ele é traduzido para o formato neutro e segue o mesmo
+        caminho de `/public/financeiro/webhooks/pagamento`: tenant da cobrança citada (RN-26),
+        idempotência pelo id do evento (RN-28) e os mesmos eventos publicados. Evento que não é de
+        pagamento responde 200 com `ignorado: true`, para o Asaas não reenviar.
+      parameters:
+        - name: asaas-access-token
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [event, payment]
+              properties:
+                id: { type: string, description: Id do evento no Asaas }
+                event: { type: string, examples: [PAYMENT_RECEIVED, PAYMENT_CONFIRMED, PAYMENT_REFUNDED] }
+                payment:
+                  type: object
+                  properties:
+                    id: { type: string }
+                    status: { type: string }
+                    value: { type: number }
+                    externalReference: { type: string, description: 'cobrancaId|pagamentoId' }
+                    paymentDate: { type: [string, 'null'], format: date }
+                    clientPaymentDate: { type: [string, 'null'], format: date }
+      responses:
+        '200':
+          description: Evento aceito, processado ou ignorado
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          recebido: { type: boolean }
+                          ignorado: { type: boolean }
+        '401':
+          description: Token do webhook ausente ou inválido; nada muda
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Envelope' }
+        '429':
+          description: Muitas requisições deste endereço
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Envelope' }
+
   /api/financeiro/contas-pagar:
     get:
       tags: [contas-a-pagar]
@@ -655,6 +760,21 @@ paths:
             type: string
             enum: ['vencimento,asc', 'vencimento,desc', 'criadoEm,desc']
             default: 'vencimento,asc'
+        - name: categoriaId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: centroCustoId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: competencia
+          in: query
+          schema:
+            type: string
+            format: date
       responses:
         '200':
           description: Página de contas a pagar
@@ -722,6 +842,74 @@ paths:
         '401': { $ref: '#/components/responses/NaoAutenticado' }
         '403': { $ref: '#/components/responses/SemPermissao' }
         '404': { $ref: '#/components/responses/NaoEncontrado' }
+    put:
+      tags:
+        - contas-a-pagar
+      operationId: editarContasPagar
+      summary: Editar conta pendente ou aprovada (a aprovação cai e precisa ser refeita)
+      description: 'Exige `financeiro.contapagar.editar`. §25: editar conta pendente ou aprovada (a
+        aprovação cai e precisa ser refeita).'
+      x-permissao: financeiro.contapagar.editar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContaPagarEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/ContaPagar'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+    delete:
+      tags:
+        - contas-a-pagar
+      operationId: cancelarContasPagar
+      summary: Cancelar (exclusão lógica); conta paga não cancela
+      description: 'Exige `financeiro.contapagar.excluir`. §25: cancelar (exclusão lógica); conta paga não cancela.'
+      x-permissao: financeiro.contapagar.excluir
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data: {}
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
 
   /api/financeiro/contas-pagar/{id}/aprovar:
     parameters:
@@ -795,6 +983,10 @@ paths:
         - name: ativa
           in: query
           schema: { type: boolean }
+        - name: ordenar
+          in: query
+          schema:
+            type: string
       responses:
         '200':
           description: Página de regras
@@ -1134,6 +1326,10 @@ paths:
           schema: { type: string, format: uuid }
         - $ref: '#/components/parameters/Pagina'
         - $ref: '#/components/parameters/Tamanho'
+        - name: ordenar
+          in: query
+          schema:
+            type: string
       responses:
         '200':
           description: Página de registros, do mais recente ao mais antigo
@@ -1212,6 +1408,3154 @@ paths:
         '400': { $ref: '#/components/responses/DadosInvalidos' }
         '401': { $ref: '#/components/responses/NaoAutenticado' }
         '403': { $ref: '#/components/responses/SemPermissao' }
+
+  /api/financeiro/cobrancas/{id}/agendamento:
+    post:
+      tags:
+        - contas-a-receber
+      operationId: agendarCobrancasAgendamento
+      summary: Status AGENDADO com a data em que o pagamento vai cair (débito agendado, acordo com o cliente)
+      description: 'Exige `financeiro.contareceber.editar`. §24: status AGENDADO com a data em que o
+        pagamento vai cair (débito agendado, acordo com o cliente).'
+      x-permissao: financeiro.contareceber.editar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgendamentoEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/Cobranca'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+    delete:
+      tags:
+        - contas-a-receber
+      operationId: desagendarCobrancasAgendamento
+      summary: Desfazer o agendamento do pagamento
+      description: Exige `financeiro.contareceber.editar`.
+      x-permissao: financeiro.contareceber.editar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/Cobranca'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/cobrancas/{id}/itens:
+    get:
+      tags:
+        - contas-a-receber
+      operationId: itensCobrancasItens
+      summary: Composição da cobrança gerada pela recorrência (fixo, excedente, adicional)
+      description: 'Exige `financeiro.contareceber.ver`. §26: composição da cobrança gerada pela
+        recorrência (fixo, excedente, adicional).'
+      x-permissao: financeiro.contareceber.ver
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/ItemCobrancaSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+
+  /api/financeiro/contas-pagar/{id}/documento:
+    put:
+      tags:
+        - contas-a-pagar
+      operationId: anexarContasPagarDocumento
+      summary: Anexa o arquivo (enviado antes em /documentos) à conta
+      description: 'Exige `financeiro.contapagar.criar`. §25 "documento": anexa o arquivo (enviado antes
+        em /documentos) à conta.'
+      x-permissao: financeiro.contapagar.criar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnexoEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/ContaPagar'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/consumos:
+    post:
+      tags:
+        - recorrencia
+      operationId: registrarConsumos
+      summary: Registrar consumos em lote (integração, até 500)
+      description: Exige `financeiro.consumo.registrar`.
+      x-permissao: financeiro.consumo.registrar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: '#/components/schemas/ConsumoIntegracao'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/ConsumoSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/recorrencias/{id}/adicionais:
+    get:
+      tags:
+        - recorrencia
+      operationId: adicionaisRecorrenciasAdicionais
+      summary: Adicionais da regra por competência
+      description: Exige `financeiro.recorrencia.ver`.
+      x-permissao: financeiro.recorrencia.ver
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/AdicionalSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+    post:
+      tags:
+        - recorrencia
+      operationId: criarAdicionalRecorrenciasAdicionais
+      summary: Lançar adicional numa competência
+      description: Exige `financeiro.recorrencia.administrar`.
+      x-permissao: financeiro.recorrencia.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdicionalEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/AdicionalSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/recorrencias/{id}/adicionais/{adicionalId}:
+    delete:
+      tags:
+        - recorrencia
+      operationId: excluirAdicionalRecorrenciasAdicionais
+      summary: Remover adicional ainda não faturado
+      description: Exige `financeiro.recorrencia.administrar`.
+      x-permissao: financeiro.recorrencia.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - name: adicionalId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data: {}
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/recorrencias/{id}/cartao:
+    put:
+      tags:
+        - recorrencia
+      operationId: registrarCartaoRecorrenciasCartao
+      summary: Vincular cartão tokenizado no provedor (cobrança automática)
+      description: Exige `financeiro.recorrencia.administrar`.
+      x-permissao: financeiro.recorrencia.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CartaoEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/RegraRecorrencia'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+    delete:
+      tags:
+        - recorrencia
+      operationId: removerCartaoRecorrenciasCartao
+      summary: Desvincular o cartão recorrente
+      description: Exige `financeiro.recorrencia.administrar`.
+      x-permissao: financeiro.recorrencia.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/RegraRecorrencia'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/recorrencias/{id}/cartao/link:
+    get:
+      tags:
+        - recorrencia
+      operationId: linkCartaoCartaoLink
+      summary: Link do provedor para o cliente cadastrar o cartão
+      description: Exige `financeiro.recorrencia.administrar`.
+      x-permissao: financeiro.recorrencia.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: object
+                        additionalProperties:
+                          type: string
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+
+  /api/financeiro/recorrencias/{id}/cartao/teste:
+    post:
+      tags:
+        - recorrencia
+      operationId: cartaoDeTesteCartaoTeste
+      summary: Vincular cartão de teste (só provedor simulado)
+      description: Exige `financeiro.recorrencia.administrar`.
+      x-permissao: financeiro.recorrencia.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/RegraRecorrencia'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/recorrencias/{id}/consumos:
+    get:
+      tags:
+        - recorrencia
+      operationId: consumosRecorrenciasConsumos
+      summary: Consumo medido por competência
+      description: Exige `financeiro.recorrencia.ver`.
+      x-permissao: financeiro.recorrencia.ver
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/ConsumoSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+    put:
+      tags:
+        - recorrencia
+      operationId: registrarConsumoRecorrenciasConsumos
+      summary: Lança ou corrige o consumo do serviço na competência (entra como excedente na próxima cobrança)
+      description: 'Exige `financeiro.recorrencia.administrar`. §41: lança ou corrige o consumo do serviço
+        na competência (entra como excedente na próxima cobrança).'
+      x-permissao: financeiro.recorrencia.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConsumoEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/ConsumoSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/recorrencias/{id}/reajustes:
+    get:
+      tags:
+        - recorrencia
+      operationId: reajustesRecorrenciasReajustes
+      summary: Histórico de reajustes da regra
+      description: Exige `financeiro.recorrencia.ver`.
+      x-permissao: financeiro.recorrencia.ver
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/ReajusteSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+    post:
+      tags:
+        - recorrencia
+      operationId: reajustarRecorrenciasReajustes
+      summary: Aplicar reajuste anual à regra (só para frente)
+      description: 'Exige `financeiro.recorrencia.administrar`. §69: IPCA, IGP-M, percentual fixo ou
+        outro; registra valor anterior, índice, novo valor e data.'
+      x-permissao: financeiro.recorrencia.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReajusteEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/ReajusteSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/recorrencias/reajustes-pendentes:
+    get:
+      tags:
+        - recorrencia
+      operationId: reajustesPendentesRecorrenciasReajustesPendentes
+      summary: Regras com reajuste anual vencido
+      description: Exige `financeiro.recorrencia.ver`.
+      x-permissao: financeiro.recorrencia.ver
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/RegraRecorrencia'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/pagamentos/{id}/estorno:
+    post:
+      tags:
+        - pagamentos
+      operationId: estornarPagamentosEstorno
+      summary: Estornar um pagamento confirmado (total ou parcial)
+      description: 'Exige `financeiro.pagamento.estornar`. §28 refund(): estorno total (sem valor) ou
+        parcial, pelo provedor quando o pagamento veio dele.'
+      x-permissao: financeiro.pagamento.estornar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EstornoEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/PagamentoSolicitado'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/cadastros/categorias:
+    get:
+      tags:
+        - cadastros
+      operationId: categoriasCadastrosCategorias
+      summary: Plano de categorias (receita e despesa)
+      description: Exige `financeiro.cadastro.ver`.
+      x-permissao: financeiro.cadastro.ver
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/CategoriaSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+    post:
+      tags:
+        - cadastros
+      operationId: criarCategoriaCadastrosCategorias
+      summary: Criar categoria
+      description: Exige `financeiro.cadastro.administrar`.
+      x-permissao: financeiro.cadastro.administrar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CategoriaEntrada'
+      responses:
+        '201':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/CategoriaSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/cadastros/categorias/{id}:
+    put:
+      tags:
+        - cadastros
+      operationId: editarCategoriaCadastrosCategorias
+      summary: Editar categoria
+      description: Exige `financeiro.cadastro.administrar`.
+      x-permissao: financeiro.cadastro.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CategoriaEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/CategoriaSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+    delete:
+      tags:
+        - cadastros
+      operationId: excluirCategoriaCadastrosCategorias
+      summary: Excluir categoria sem lançamentos
+      description: Exige `financeiro.cadastro.administrar`.
+      x-permissao: financeiro.cadastro.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data: {}
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/cadastros/categorias/plano-padrao:
+    post:
+      tags:
+        - cadastros
+      operationId: planoPadraoCategoriasPlanoPadrao
+      summary: Criar o plano de categorias padrão (só com o cadastro vazio)
+      description: Exige `financeiro.cadastro.administrar`.
+      x-permissao: financeiro.cadastro.administrar
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/CategoriaSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/cadastros/centros-custo:
+    get:
+      tags:
+        - cadastros
+      operationId: centrosCadastrosCentrosCusto
+      summary: Centros de custo
+      description: Exige `financeiro.cadastro.ver`.
+      x-permissao: financeiro.cadastro.ver
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/CentroCustoSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+    post:
+      tags:
+        - cadastros
+      operationId: criarCentroCadastrosCentrosCusto
+      summary: Criar centro de custo
+      description: Exige `financeiro.cadastro.administrar`.
+      x-permissao: financeiro.cadastro.administrar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CentroCustoEntrada'
+      responses:
+        '201':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/CentroCustoSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/cadastros/centros-custo/{id}:
+    put:
+      tags:
+        - cadastros
+      operationId: editarCentroCadastrosCentrosCusto
+      summary: Editar centro de custo
+      description: Exige `financeiro.cadastro.administrar`.
+      x-permissao: financeiro.cadastro.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CentroCustoEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/CentroCustoSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+    delete:
+      tags:
+        - cadastros
+      operationId: excluirCentroCadastrosCentrosCusto
+      summary: Excluir centro de custo sem lançamentos
+      description: Exige `financeiro.cadastro.administrar`.
+      x-permissao: financeiro.cadastro.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data: {}
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/cadastros/contas-bancarias:
+    get:
+      tags:
+        - cadastros
+      operationId: contasCadastrosContasBancarias
+      summary: Contas bancárias
+      description: Exige `financeiro.cadastro.ver`.
+      x-permissao: financeiro.cadastro.ver
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/ContaBancariaSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+    post:
+      tags:
+        - cadastros
+      operationId: criarContaCadastrosContasBancarias
+      summary: Criar conta bancária
+      description: Exige `financeiro.cadastro.administrar`.
+      x-permissao: financeiro.cadastro.administrar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContaBancariaEntrada'
+      responses:
+        '201':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/ContaBancariaSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/cadastros/contas-bancarias/{id}:
+    put:
+      tags:
+        - cadastros
+      operationId: editarContaCadastrosContasBancarias
+      summary: Editar conta bancária
+      description: Exige `financeiro.cadastro.administrar`.
+      x-permissao: financeiro.cadastro.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContaBancariaEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/ContaBancariaSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+    delete:
+      tags:
+        - cadastros
+      operationId: excluirContaCadastrosContasBancarias
+      summary: Excluir conta bancária sem transações
+      description: Exige `financeiro.cadastro.administrar`.
+      x-permissao: financeiro.cadastro.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data: {}
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/dre:
+    get:
+      tags:
+        - gerencial
+      operationId: dreDre
+      summary: DRE gerencial por competência ou caixa, com margem bruta e líquida
+      description: Exige `financeiro.dre.ver`. de/ate no formato AAAA-MM (ou data, da qual se usa o mês).
+      x-permissao: financeiro.dre.ver
+      parameters:
+        - name: de
+          in: query
+          schema:
+            type: string
+        - name: ate
+          in: query
+          schema:
+            type: string
+        - name: regime
+          in: query
+          schema:
+            type: string
+            enum:
+              - COMPETENCIA
+              - CAIXA
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/Dre'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/fluxo-caixa:
+    get:
+      tags:
+        - gerencial
+      operationId: fluxoFluxoCaixa
+      summary: Fluxo de caixa realizado e previsto
+      description: Exige `financeiro.fluxocaixa.ver`.
+      x-permissao: financeiro.fluxocaixa.ver
+      parameters:
+        - name: de
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: ate
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: agrupamento
+          in: query
+          schema:
+            type: string
+            enum:
+              - DIA
+              - SEMANA
+              - MES
+        - name: contaBancariaId
+          in: query
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/Fluxo'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/relatorios/{relatorio}/exportar:
+    get:
+      tags:
+        - relatorios
+      operationId: exportarRelatoriosExportar
+      summary: 'Exportar relatório: contas-pagar, inadimplencia, mrr, fluxo-caixa, dre, comissoes,
+        conciliacao, notas-fiscais'
+      description: Exige `financeiro.relatorio.exportar`.
+      x-permissao: financeiro.relatorio.exportar
+      parameters:
+        - name: relatorio
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: formato
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: de
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: ate
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: competencia
+          in: query
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            type: string
+        - name: contaBancariaId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: regime
+          in: query
+          schema:
+            type: string
+        - name: agrupamento
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Arquivo (única exceção ao envelope)
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+
+  /api/financeiro/conciliacao/automatica:
+    post:
+      tags:
+        - conciliacao
+      operationId: automaticaConciliacaoAutomatica
+      summary: Rodar de novo a conciliação automática nas pendentes
+      description: Exige `financeiro.conciliacao.executar`.
+      x-permissao: financeiro.conciliacao.executar
+      parameters:
+        - name: contaBancariaId
+          in: query
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: object
+                        additionalProperties:
+                          type: integer
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/conciliacao/extratos:
+    get:
+      tags:
+        - conciliacao
+      operationId: extratosConciliacaoExtratos
+      summary: Extratos OFX importados
+      description: Exige `financeiro.conciliacao.ver`.
+      x-permissao: financeiro.conciliacao.ver
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/ExtratoSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+    post:
+      tags:
+        - conciliacao
+      operationId: importarConciliacaoExtratos
+      summary: Importar extrato OFX (concilia automaticamente o que bater)
+      description: Exige `financeiro.conciliacao.executar`.
+      x-permissao: financeiro.conciliacao.executar
+      parameters:
+        - name: contaBancariaId
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                arquivo:
+                  type: string
+                  format: binary
+              required:
+                - arquivo
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/Importacao'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/conciliacao/resumo:
+    get:
+      tags:
+        - conciliacao
+      operationId: resumoConciliacaoResumo
+      summary: Resumo da conciliação por conta bancária
+      description: Exige `financeiro.conciliacao.ver`.
+      x-permissao: financeiro.conciliacao.ver
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/ResumoConta'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/conciliacao/transacoes:
+    get:
+      tags:
+        - conciliacao
+      operationId: listarConciliacaoTransacoes
+      summary: Transações bancárias importadas
+      description: Exige `financeiro.conciliacao.ver`.
+      x-permissao: financeiro.conciliacao.ver
+      parameters:
+        - name: contaBancariaId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum:
+              - PENDENTE
+              - CONCILIADA
+              - IGNORADA
+        - name: de
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: ate
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: extratoId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/Pagina'
+        - $ref: '#/components/parameters/Tamanho'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/Pagina'
+                          - properties:
+                              itens:
+                                type: array
+                                items:
+                                  $ref: '#/components/schemas/TransacaoSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+    post:
+      tags:
+        - conciliacao
+      operationId: registrarConciliacaoTransacoes
+      summary: Registrar lançamento bancário sem arquivo (API do banco ou caixa)
+      description: Exige `financeiro.conciliacao.executar`.
+      x-permissao: financeiro.conciliacao.executar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransacaoEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/TransacaoSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/conciliacao/transacoes/{id}/conciliar:
+    post:
+      tags:
+        - conciliacao
+      operationId: conciliarTransacoesConciliar
+      summary: Conciliar transação com pagamento ou conta a pagar
+      description: Exige `financeiro.conciliacao.executar`.
+      x-permissao: financeiro.conciliacao.executar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConciliacaoEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/TransacaoSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/conciliacao/transacoes/{id}/desfazer:
+    post:
+      tags:
+        - conciliacao
+      operationId: desfazerTransacoesDesfazer
+      summary: Desfazer conciliação
+      description: Exige `financeiro.conciliacao.executar`.
+      x-permissao: financeiro.conciliacao.executar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/TransacaoSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/conciliacao/transacoes/{id}/ignorar:
+    post:
+      tags:
+        - conciliacao
+      operationId: ignorarTransacoesIgnorar
+      summary: Ignorar transação (tarifa, transferência entre contas)
+      description: Exige `financeiro.conciliacao.executar`.
+      x-permissao: financeiro.conciliacao.executar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/TransacaoSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/conciliacao/transacoes/{id}/sugestoes:
+    get:
+      tags:
+        - conciliacao
+      operationId: sugestoesTransacoesSugestoes
+      summary: Sugestões de conciliação para a transação
+      description: Exige `financeiro.conciliacao.ver`.
+      x-permissao: financeiro.conciliacao.ver
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/Sugestoes'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+
+  /api/financeiro/comissoes:
+    get:
+      tags:
+        - comissoes
+      operationId: listarComissoes
+      summary: Comissões apuradas (sem administrar, só as do próprio usuário)
+      description: Exige `financeiro.comissao.ver`.
+      x-permissao: financeiro.comissao.ver
+      parameters:
+        - name: competencia
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: beneficiarioTipo
+          in: query
+          schema:
+            type: string
+            enum:
+              - VENDEDOR
+              - SDR
+              - PARCEIRO
+        - name: beneficiarioId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum:
+              - A_PAGAR
+              - LANCADA
+              - CANCELADA
+        - $ref: '#/components/parameters/Pagina'
+        - $ref: '#/components/parameters/Tamanho'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/Pagina'
+                          - properties:
+                              itens:
+                                type: array
+                                items:
+                                  $ref: '#/components/schemas/ComissaoSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/comissoes/{id}/cancelar:
+    post:
+      tags:
+        - comissoes
+      operationId: cancelarComissoesCancelar
+      summary: Cancelar comissão a pagar
+      description: Exige `financeiro.comissao.administrar`.
+      x-permissao: financeiro.comissao.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data: {}
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/comissoes/fechamento:
+    post:
+      tags:
+        - comissoes
+      operationId: fecharComissoesFechamento
+      summary: 'Fechar a competência: lança as comissões a pagar em contas a pagar (uma por beneficiário)'
+      description: Exige `financeiro.comissao.administrar`.
+      x-permissao: financeiro.comissao.administrar
+      parameters:
+        - name: competencia
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/Fechamento'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/comissoes/regras:
+    get:
+      tags:
+        - comissoes
+      operationId: regrasComissoesRegras
+      summary: Regras de comissão
+      description: Exige `financeiro.comissao.ver`.
+      x-permissao: financeiro.comissao.ver
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/RegraComissao'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+    post:
+      tags:
+        - comissoes
+      operationId: criarRegraComissoesRegras
+      summary: Criar regra de comissão
+      description: Exige `financeiro.comissao.administrar`.
+      x-permissao: financeiro.comissao.administrar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegraComissaoEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/RegraComissao'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/comissoes/regras/{id}:
+    put:
+      tags:
+        - comissoes
+      operationId: editarRegraComissoesRegras
+      summary: Editar regra de comissão
+      description: Exige `financeiro.comissao.administrar`.
+      x-permissao: financeiro.comissao.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegraComissaoEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/RegraComissao'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+    delete:
+      tags:
+        - comissoes
+      operationId: excluirRegraComissoesRegras
+      summary: Excluir regra de comissão
+      description: Exige `financeiro.comissao.administrar`.
+      x-permissao: financeiro.comissao.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data: {}
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/notas-fiscais:
+    get:
+      tags:
+        - notas-fiscais
+      operationId: listarNotasFiscais
+      summary: Notas fiscais emitidas e recebidas
+      description: Exige `financeiro.notafiscal.ver`.
+      x-permissao: financeiro.notafiscal.ver
+      parameters:
+        - name: tipo
+          in: query
+          schema:
+            type: string
+            enum:
+              - EMITIDA
+              - RECEBIDA
+        - name: competencia
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum:
+              - AUTORIZADA
+              - CANCELADA
+        - name: cobrancaId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/Pagina'
+        - $ref: '#/components/parameters/Tamanho'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/Pagina'
+                          - properties:
+                              itens:
+                                type: array
+                                items:
+                                  $ref: '#/components/schemas/NotaSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+    post:
+      tags:
+        - notas-fiscais
+      operationId: registrarNotasFiscais
+      summary: Registrar nota fiscal
+      description: Exige `financeiro.notafiscal.registrar`.
+      x-permissao: financeiro.notafiscal.registrar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NotaEntrada'
+      responses:
+        '201':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/NotaSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/notas-fiscais/{id}:
+    get:
+      tags:
+        - notas-fiscais
+      operationId: verNotasFiscais
+      summary: Dados da nota fiscal
+      description: Exige `financeiro.notafiscal.ver`.
+      x-permissao: financeiro.notafiscal.ver
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/NotaSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+
+  /api/financeiro/notas-fiscais/{id}/cancelar:
+    post:
+      tags:
+        - notas-fiscais
+      operationId: cancelarNotasFiscaisCancelar
+      summary: Cancelar nota fiscal
+      description: Exige `financeiro.notafiscal.registrar`.
+      x-permissao: financeiro.notafiscal.registrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelamentoEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/NotaSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/notas-fiscais/{id}/documento:
+    put:
+      tags:
+        - notas-fiscais
+      operationId: anexarNotasFiscaisDocumento
+      summary: Anexar XML ou PDF à nota
+      description: Exige `financeiro.notafiscal.registrar`.
+      x-permissao: financeiro.notafiscal.registrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnexoEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/NotaSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/contabilidade/exportar:
+    get:
+      tags:
+        - contabilidade
+      operationId: exportarContabilidadeExportar
+      summary: Lançamentos da competência em CSV, XLSX, PDF, OFX ou o pacote ZIP completo (§37)
+      description: Exige `financeiro.contabilidade.ver`.
+      x-permissao: financeiro.contabilidade.ver
+      parameters:
+        - name: competencia
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: formato
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Arquivo (única exceção ao envelope)
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/contabilidade/fechamentos:
+    get:
+      tags:
+        - contabilidade
+      operationId: fechamentosContabilidadeFechamentos
+      summary: Fechamentos contábeis por competência
+      description: Exige `financeiro.contabilidade.ver`.
+      x-permissao: financeiro.contabilidade.ver
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/FechamentoSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/contabilidade/fechamentos/{competencia}:
+    get:
+      tags:
+        - contabilidade
+      operationId: fechamentoContabilidadeFechamentos
+      summary: Fechamento da competência, com checklist e diagnóstico
+      description: Exige `financeiro.contabilidade.ver`.
+      x-permissao: financeiro.contabilidade.ver
+      parameters:
+        - name: competencia
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/FechamentoSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+
+  /api/financeiro/contabilidade/fechamentos/{competencia}/iniciar:
+    post:
+      tags:
+        - contabilidade
+      operationId: iniciarFechamentosIniciar
+      summary: Iniciar o fechamento da competência
+      description: Exige `financeiro.contabilidade.ver`.
+      x-permissao: financeiro.contabilidade.ver
+      parameters:
+        - name: competencia
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/FechamentoSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/contabilidade/fechamentos/{competencia}/itens/{item}:
+    put:
+      tags:
+        - contabilidade
+      operationId: marcarFechamentosItens
+      summary: Marcar item do checklist do fechamento
+      description: Exige `financeiro.contabilidade.ver`.
+      x-permissao: financeiro.contabilidade.ver
+      parameters:
+        - name: competencia
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: item
+          in: path
+          required: true
+          schema:
+            type: string
+            enum:
+              - RECEITAS_CONFERIDAS
+              - DESPESAS_CONFERIDAS
+              - EXTRATOS_CONFERIDOS
+              - NOTAS_EMITIDAS
+              - NOTAS_RECEBIDAS
+              - COMPROVANTES
+              - COMISSOES
+              - IMPOSTOS
+              - LANCAMENTOS_CLASSIFICADOS
+              - DOCUMENTACAO_COMPLETA
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ItemFechamentoEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/FechamentoSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/contabilidade/fechamentos/{competencia}/status:
+    patch:
+      tags:
+        - contabilidade
+      operationId: statusFechamentosStatus
+      summary: Mudar o status do fechamento (pronto, enviado, em análise, pendência, finalizado)
+      description: Exige `financeiro.contabilidade.ver`.
+      x-permissao: financeiro.contabilidade.ver
+      parameters:
+        - name: competencia
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StatusEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/FechamentoSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/contabilidade/integracoes:
+    get:
+      tags:
+        - contabilidade
+      operationId: integracoesContabilidadeIntegracoes
+      summary: Conectores contábeis disponíveis e previstos
+      description: Exige `financeiro.contabilidade.ver`.
+      x-permissao: financeiro.contabilidade.ver
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Integracao'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/contabilidade/lancamentos:
+    get:
+      tags:
+        - contabilidade
+      operationId: lancamentosContabilidadeLancamentos
+      summary: Lançamentos contábeis (débito e crédito) da competência
+      description: Exige `financeiro.contabilidade.ver`.
+      x-permissao: financeiro.contabilidade.ver
+      parameters:
+        - name: competencia
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Lancamento'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/contabilidade/portal:
+    get:
+      tags:
+        - contabilidade
+      operationId: portalContabilidadePortal
+      summary: Visão do portal da contabilidade para a competência
+      description: 'Exige `financeiro.contabilidade.ver`. §34: o que o escritório vê — receitas, despesas,
+        recebimentos, pagamentos, notas, comprovantes, movimentação bancária, contratos de origem das
+        receitas, categorias e centros de custo.'
+      x-permissao: financeiro.contabilidade.ver
+      parameters:
+        - name: competencia
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: object
+                        additionalProperties: {}
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/documentos:
+    get:
+      tags:
+        - documentos
+      operationId: listarDocumentos
+      summary: Biblioteca de documentos
+      description: Exige `financeiro.documento.ver`.
+      x-permissao: financeiro.documento.ver
+      parameters:
+        - name: entidade
+          in: query
+          schema:
+            type: string
+        - name: registroId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: categoria
+          in: query
+          schema:
+            type: string
+            enum:
+              - COMPROVANTE
+              - NOTA_FISCAL
+              - BOLETO
+              - EXTRATO
+              - CONTRATO
+              - RECIBO
+              - RELATORIO
+              - OUTRO
+        - $ref: '#/components/parameters/Pagina'
+        - $ref: '#/components/parameters/Tamanho'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/Pagina'
+                          - properties:
+                              itens:
+                                type: array
+                                items:
+                                  $ref: '#/components/schemas/DocumentoSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+    post:
+      tags:
+        - documentos
+      operationId: enviarDocumentos
+      summary: Enviar documento (multipart)
+      description: Exige `financeiro.documento.enviar`.
+      x-permissao: financeiro.documento.enviar
+      parameters:
+        - name: categoria
+          in: query
+          schema:
+            type: string
+            enum:
+              - COMPROVANTE
+              - NOTA_FISCAL
+              - BOLETO
+              - EXTRATO
+              - CONTRATO
+              - RECIBO
+              - RELATORIO
+              - OUTRO
+        - name: entidade
+          in: query
+          schema:
+            type: string
+        - name: registroId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: descricao
+          in: query
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                arquivo:
+                  type: string
+                  format: binary
+              required:
+                - arquivo
+      responses:
+        '201':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/DocumentoSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/documentos/{id}:
+    get:
+      tags:
+        - documentos
+      operationId: verDocumentos
+      summary: Dados do documento
+      description: Exige `financeiro.documento.ver`.
+      x-permissao: financeiro.documento.ver
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/DocumentoSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+    delete:
+      tags:
+        - documentos
+      operationId: excluirDocumentos
+      summary: Excluir documento não vinculado
+      description: Exige `financeiro.documento.enviar`.
+      x-permissao: financeiro.documento.enviar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data: {}
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/documentos/{id}/arquivo:
+    get:
+      tags:
+        - documentos
+      operationId: baixarDocumentosArquivo
+      summary: Baixar o arquivo do documento
+      description: Exige `financeiro.documento.ver`.
+      x-permissao: financeiro.documento.ver
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Arquivo (única exceção ao envelope)
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+
+  /api/financeiro/configuracoes:
+    get:
+      tags:
+        - configuracoes
+      operationId: verConfiguracoes
+      summary: Configurações do tenant (juros e multa automáticos)
+      description: Exige `financeiro.configuracao.administrar`.
+      x-permissao: financeiro.configuracao.administrar
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/Configuracao'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+    put:
+      tags:
+        - configuracoes
+      operationId: salvarConfiguracoes
+      summary: Alterar configurações do tenant
+      description: Exige `financeiro.configuracao.administrar`.
+      x-permissao: financeiro.configuracao.administrar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Configuracao'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/Configuracao'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/configuracoes/encargos/recalcular:
+    post:
+      tags:
+        - configuracoes
+      operationId: recalcularEncargosRecalcular
+      summary: Recalcular agora juros e multa das cobranças atrasadas do tenant
+      description: Exige `financeiro.configuracao.administrar`.
+      x-permissao: financeiro.configuracao.administrar
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: object
+                        additionalProperties:
+                          type: integer
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/webhooks:
+    get:
+      tags:
+        - webhooks-saida
+      operationId: listarWebhooks
+      summary: Assinaturas de webhooks de saída
+      description: Exige `financeiro.webhook.administrar`.
+      x-permissao: financeiro.webhook.administrar
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/AssinaturaSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+    post:
+      tags:
+        - webhooks-saida
+      operationId: criarWebhooks
+      summary: Criar assinatura de webhook de saída (o segredo aparece uma vez)
+      description: Exige `financeiro.webhook.administrar`.
+      x-permissao: financeiro.webhook.administrar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AssinaturaEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/AssinaturaSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/webhooks/{id}:
+    put:
+      tags:
+        - webhooks-saida
+      operationId: editarWebhooks
+      summary: Editar assinatura de webhook
+      description: Exige `financeiro.webhook.administrar`.
+      x-permissao: financeiro.webhook.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AssinaturaEntrada'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/AssinaturaSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+    delete:
+      tags:
+        - webhooks-saida
+      operationId: excluirWebhooks
+      summary: Excluir assinatura de webhook
+      description: Exige `financeiro.webhook.administrar`.
+      x-permissao: financeiro.webhook.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data: {}
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/webhooks/{id}/segredo:
+    post:
+      tags:
+        - webhooks-saida
+      operationId: trocarSegredoWebhooksSegredo
+      summary: Trocar o segredo da assinatura
+      description: Exige `financeiro.webhook.administrar`.
+      x-permissao: financeiro.webhook.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/AssinaturaSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/webhooks/{id}/teste:
+    post:
+      tags:
+        - webhooks-saida
+      operationId: testarWebhooksTeste
+      summary: Enviar entrega de teste
+      description: Exige `financeiro.webhook.administrar`.
+      x-permissao: financeiro.webhook.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/Entrega'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/webhooks/entregas:
+    get:
+      tags:
+        - webhooks-saida
+      operationId: entregasWebhooksEntregas
+      summary: Entregas de webhooks de saída
+      description: Exige `financeiro.webhook.administrar`.
+      x-permissao: financeiro.webhook.administrar
+      parameters:
+        - name: assinaturaId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Entrega'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/webhooks/entregas/{id}/reenviar:
+    post:
+      tags:
+        - webhooks-saida
+      operationId: reenviarEntregasReenviar
+      summary: Reenviar entrega que falhou
+      description: Exige `financeiro.webhook.administrar`.
+      x-permissao: financeiro.webhook.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data: {}
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /api/financeiro/webhooks/eventos:
+    get:
+      tags:
+        - webhooks-saida
+      operationId: eventosWebhooksEventos
+      summary: Eventos que podem ser assinados
+      description: Exige `financeiro.webhook.administrar`.
+      x-permissao: financeiro.webhook.administrar
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/EventoAssinavel'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/portal/acessos:
+    get:
+      tags:
+        - portal
+      operationId: listarPortalAcessos
+      summary: Links do portal de uma empresa (sem o token)
+      description: Exige `financeiro.portal.administrar`.
+      x-permissao: financeiro.portal.administrar
+      parameters:
+        - name: empresaId
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/AcessoSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+    post:
+      tags:
+        - portal
+      operationId: criarPortalAcessos
+      summary: Gerar link do portal do cliente para uma empresa (e enviar por e-mail)
+      description: Exige `financeiro.portal.administrar`.
+      x-permissao: financeiro.portal.administrar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AcessoEntrada'
+      responses:
+        '201':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/AcessoCriadoSaida'
+        '400':
+          $ref: '#/components/responses/DadosInvalidos'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+
+  /api/financeiro/portal/acessos/{id}:
+    delete:
+      tags:
+        - portal
+      operationId: revogarPortalAcessos
+      summary: Revogar um link do portal
+      description: Exige `financeiro.portal.administrar`.
+      x-permissao: financeiro.portal.administrar
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/AcessoSaida'
+        '401':
+          $ref: '#/components/responses/NaoAutenticado'
+        '403':
+          $ref: '#/components/responses/SemPermissao'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+
+  /public/financeiro/portal:
+    get:
+      tags:
+        - portal
+      operationId: verPublicoPortal
+      summary: Cobranças da empresa do link (em aberto e pagas dos últimos 12 meses)
+      security: []
+      parameters:
+        - name: X-Portal-Token
+          in: header
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/Portal'
+        '401':
+          description: Link do portal inválido, expirado ou revogado (sempre a mesma resposta)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+        '429':
+          description: Muitas requisições deste endereço (limite por IP de /public/**)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+
+  /public/financeiro/portal/cobrancas/{id}/boleto:
+    post:
+      tags:
+        - portal
+      operationId: boletoPublicoCobrancasBoleto
+      summary: Gerar (ou reabrir) o boleto de uma cobrança
+      security: []
+      parameters:
+        - name: X-Portal-Token
+          in: header
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/PagamentoDoCliente'
+        '401':
+          description: Link do portal inválido, expirado ou revogado (sempre a mesma resposta)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+        '429':
+          description: Muitas requisições deste endereço (limite por IP de /public/**)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+
+  /public/financeiro/portal/cobrancas/{id}/pix:
+    post:
+      tags:
+        - portal
+      operationId: pixPublicoCobrancasPix
+      summary: Gerar (ou reabrir) o PIX de uma cobrança
+      security: []
+      parameters:
+        - name: X-Portal-Token
+          in: header
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: Sucesso
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - properties:
+                      data:
+                        $ref: '#/components/schemas/PagamentoDoCliente'
+        '401':
+          description: Link do portal inválido, expirado ou revogado (sempre a mesma resposta)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+        '404':
+          $ref: '#/components/responses/NaoEncontrado'
+        '409':
+          $ref: '#/components/responses/Conflito'
+        '422':
+          $ref: '#/components/responses/RegraDeNegocio'
+        '429':
+          description: Muitas requisições deste endereço (limite por IP de /public/**)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+
+
+webhooks:
+  eventoFinanceiro:
+    post:
+      tags: [webhooks-saida]
+      operationId: entregaWebhookSaida
+      summary: Entrega de um evento do Financeiro ao endereço cadastrado pelo cliente (§91)
+      description: |
+        O Financeiro faz este POST para a URL de cada assinatura ativa do tenant que assina o evento
+        (cadastro em `/api/financeiro/webhooks`). Eventos assináveis, com o apelido do Prompt Mestre:
+        `financeiro.cobranca.criada` (invoice.created), `financeiro.pagamento.confirmado`
+        (payment.received), `financeiro.pagamento.atrasado` (payment.overdue),
+        `financeiro.pagamento.falhou` (payment.failed), `financeiro.consumo.excedido` (usage.exceeded),
+        `financeiro.reajuste.aplicado` (contract.readjusted) e `financeiro.fechamento.enviado`
+        (accounting.period.sent).
+
+        Segurança do lado do Financeiro (§84): só HTTPS; o destino não pode ser loopback, rede
+        privada, CGNAT, link-local nem metadados de nuvem, conferido no cadastro e em cada entrega,
+        e a conexão é feita no IP conferido (contra DNS rebinding); redirecionamento não é seguido.
+
+        Como validar do lado de quem recebe: calcule HMAC-SHA256 (hex) de `t + "." + corpo` com o
+        segredo da assinatura e compare com `v1` do cabeçalho `X-Financeiro-Assinatura`
+        (`t=<epoch>,v1=<hex>`); recuse `t` muito antigo. Use `X-Financeiro-Evento-Id` para
+        idempotência. Resposta 2xx confirma; qualquer outra (ou timeout de 10 s) leva a nova tentativa
+        em 1, 5, 25, 125 e 625 minutos, e depois a FALHOU, reenviável pela tela.
+      parameters:
+        - { name: X-Financeiro-Evento, in: header, required: true, schema: { type: string, example: financeiro.pagamento.confirmado } }
+        - { name: X-Financeiro-Evento-Apelido, in: header, required: true, schema: { type: string, example: payment.received } }
+        - { name: X-Financeiro-Evento-Id, in: header, required: true, schema: { type: string, format: uuid } }
+        - { name: X-Financeiro-Entrega, in: header, required: true, schema: { type: string, format: uuid } }
+        - { name: X-Financeiro-Assinatura, in: header, required: true, schema: { type: string, example: 't=1764270000,v1=5f2c…' } }
+      requestBody:
+        required: true
+        description: O mesmo envelope de evento publicado no RabbitMQ (financeiro.asyncapi.yaml)
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, tipo, versao, tenantId, moduloOrigem, ocorridoEm, dados]
+              properties:
+                id: { type: string, format: uuid }
+                tipo: { type: string, example: financeiro.pagamento.confirmado }
+                versao: { type: integer, example: 1 }
+                tenantId: { type: string, format: uuid }
+                moduloOrigem: { type: string, example: financeiro }
+                ocorridoEm: { type: string, format: date-time }
+                usuarioId: { type: [string, 'null'], format: uuid }
+                correlacaoId: { type: [string, 'null'] }
+                dados: { type: object, description: 'Campos do evento, como no AsyncAPI' }
+      responses:
+        '200':
+          description: Qualquer 2xx confirma a entrega
 
 components:
   securitySchemes:
@@ -1381,6 +4725,31 @@ components:
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
         deletedAt: { type: [string, 'null'], format: date-time, example: null }
+        categoriaId:
+          type: string
+          format: uuid
+        centroCustoId:
+          type: string
+          format: uuid
+        vendedorId:
+          type: string
+          format: uuid
+        sdrId:
+          type: string
+          format: uuid
+        parceiroId:
+          type: string
+          format: uuid
+        valorVariavel:
+          type: number
+        encargosManuais:
+          type: boolean
+        encargosCalculadosEm:
+          type: string
+          format: date
+        agendadaPara:
+          type: string
+          format: date
 
     CobrancaEntrada:
       type: object
@@ -1432,6 +4801,18 @@ components:
         valorPago: { type: [number, 'null'], multipleOf: 0.01 }
         createdBy: { type: [string, 'null'], format: uuid }
         createdAt: { type: string, format: date-time }
+        categoriaId:
+          type: string
+          format: uuid
+        centroCustoId:
+          type: string
+          format: uuid
+        contaBancariaId:
+          type: string
+          format: uuid
+        documentoId:
+          type: string
+          format: uuid
 
     ContaPagarEntrada:
       type: object
@@ -1446,6 +4827,18 @@ components:
         valor: { type: number, exclusiveMinimum: 0, multipleOf: 0.01 }
         documento: { type: [string, 'null'], maxLength: 60 }
         observacoes: { type: [string, 'null'], maxLength: 500 }
+        categoriaId:
+          type: string
+          format: uuid
+        centroCustoId:
+          type: string
+          format: uuid
+        contaBancariaId:
+          type: string
+          format: uuid
+        documentoId:
+          type: string
+          format: uuid
 
     PagamentoContaEntrada:
       type: object
@@ -1467,6 +4860,16 @@ components:
         total: { type: number, readOnly: true, multipleOf: 0.01 }
         vigenteDesde: { type: string, format: date, readOnly: true }
         vigenteAte: { type: [string, 'null'], format: date, readOnly: true }
+        valorExcedente:
+          type: number
+        custoUnitario:
+          type: number
+        fabricante:
+          type: string
+          maxLength: 80
+          minLength: 0
+        margemPercentual:
+          type: number
 
     RegraRecorrencia:
       type: object
@@ -1491,6 +4894,38 @@ components:
         vigenciaInicio: { type: string, format: date }
         vigenciaFim: { type: [string, 'null'], format: date }
         createdAt: { type: string, format: date-time }
+        vendedorId:
+          type: string
+          format: uuid
+        sdrId:
+          type: string
+          format: uuid
+        parceiroId:
+          type: string
+          format: uuid
+        categoriaId:
+          type: string
+          format: uuid
+        centroCustoId:
+          type: string
+          format: uuid
+        indiceReajuste:
+          type: string
+          enum:
+            - IPCA
+            - IGPM
+            - PERCENTUAL_FIXO
+            - OUTRO
+        mesReajuste:
+          type: integer
+        cobrancaAutomatica:
+          type: boolean
+        cartaoFinal:
+          type: string
+        cartaoBandeira:
+          type: string
+        mrr:
+          type: number
 
     RegraRecorrenciaEntrada:
       type: object
@@ -1508,6 +4943,32 @@ components:
             - type: 'null'
         ativa: { type: [boolean, 'null'], description: false encerra a regra; true reativa }
         itens: { type: array, minItems: 1, items: { $ref: '#/components/schemas/ItemRecorrencia' } }
+        vendedorId:
+          type: string
+          format: uuid
+        sdrId:
+          type: string
+          format: uuid
+        parceiroId:
+          type: string
+          format: uuid
+        categoriaId:
+          type: string
+          format: uuid
+        centroCustoId:
+          type: string
+          format: uuid
+        indiceReajuste:
+          type: string
+          enum:
+            - IPCA
+            - IGPM
+            - PERCENTUAL_FIXO
+            - OUTRO
+        mesReajuste:
+          type: integer
+          maximum: 12
+          minimum: 1
 
     PagamentoSolicitado:
       type: object
@@ -1530,6 +4991,18 @@ components:
         confirmadoEm: { type: [string, 'null'], format: date-time }
         comprovanteId: { type: [string, 'null'], format: uuid }
         createdAt: { type: string, format: date-time }
+        contaBancariaId:
+          type: string
+          format: uuid
+        estornadoEm:
+          type: string
+          format: date-time
+        valorEstornado:
+          type: number
+        motivoEstorno:
+          type: string
+        valorExcedente:
+          type: number
 
     WebhookPagamentoEntrada:
       type: object
@@ -1693,6 +5166,34 @@ components:
         cobrancasAtrasadas: { type: integer }
         mrrAtual: { type: number, multipleOf: 0.01 }
         arr: { type: number, multipleOf: 0.01 }
+        receitaMes:
+          type: number
+        despesasMes:
+          type: number
+        resultadoMes:
+          type: number
+        margemMes:
+          type: number
+        pagoMes:
+          type: number
+        entradasPrevistas30d:
+          type: number
+        saidasPrevistas30d:
+          type: number
+        saldoProjetado30d:
+          type: number
+        saldoBancario:
+          type: number
+        conciliacoesPendentes:
+          type: integer
+        comissoesAPagar:
+          type: number
+        reajustesDoMes:
+          type: integer
+        custoServicosMes:
+          type: number
+        margemBrutaMes:
+          type: number
 
     RegistroAuditoria:
       type: object
@@ -1708,3 +5209,1568 @@ components:
         registroId: { type: string, format: uuid }
         valorAnterior: { type: [object, 'null'] }
         valorNovo: { type: [object, 'null'] }
+
+    AcessoCriadoSaida:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        empresaId:
+          type: string
+          format: uuid
+        expiraEm:
+          type: string
+          format: date-time
+        link:
+          type: string
+        emailEnviado:
+          type: boolean
+        enviadoPara:
+          type: string
+
+    AcessoEntrada:
+      type: object
+      properties:
+        empresaId:
+          type: string
+          format: uuid
+        diasValidade:
+          type: integer
+          maximum: 90
+          minimum: 1
+        enviarEmail:
+          type: boolean
+      required:
+        - empresaId
+
+    AcessoSaida:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        empresaId:
+          type: string
+          format: uuid
+        expiraEm:
+          type: string
+          format: date-time
+        revogadoEm:
+          type: string
+          format: date-time
+        valido:
+          type: boolean
+        acessos:
+          type: integer
+        ultimoAcessoEm:
+          type: string
+          format: date-time
+        enviadoPara:
+          type: string
+        createdBy:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+
+    AdicionalEntrada:
+      type: object
+      properties:
+        competencia:
+          type: string
+          format: date
+        descricao:
+          type: string
+          maxLength: 200
+          minLength: 0
+        valor:
+          type: number
+      required:
+        - competencia
+        - descricao
+        - valor
+
+    AdicionalSaida:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        recorrenciaId:
+          type: string
+          format: uuid
+        competencia:
+          type: string
+          format: date
+        descricao:
+          type: string
+        valor:
+          type: number
+        cobrancaId:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+
+    AgendamentoEntrada:
+      type: object
+      properties:
+        data:
+          type: string
+          format: date
+      required:
+        - data
+
+    AnexoEntrada:
+      type: object
+      properties:
+        documentoId:
+          type: string
+          format: uuid
+      required:
+        - documentoId
+
+    AssinaturaEntrada:
+      type: object
+      properties:
+        descricao:
+          type: string
+          maxLength: 120
+          minLength: 0
+        url:
+          type: string
+          maxLength: 500
+          minLength: 0
+        eventos:
+          type: array
+          items:
+            type: string
+          minItems: 1
+        ativa:
+          type: boolean
+      required:
+        - descricao
+        - eventos
+        - url
+
+    AssinaturaSaida:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        descricao:
+          type: string
+        url:
+          type: string
+        eventos:
+          type: array
+          items:
+            type: string
+        ativa:
+          type: boolean
+        segredo:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        entregues:
+          type: integer
+        pendentes:
+          type: integer
+        falhas:
+          type: integer
+
+    CancelamentoEntrada:
+      type: object
+      properties:
+        motivo:
+          type: string
+          minLength: 1
+      required:
+        - motivo
+
+    Candidato:
+      type: object
+      properties:
+        tipo:
+          type: string
+        id:
+          type: string
+          format: uuid
+        titulo:
+          type: string
+        valor:
+          type: number
+        data:
+          type: string
+          format: date
+        diasDeDiferenca:
+          type: integer
+
+    CartaoEntrada:
+      type: object
+      properties:
+        tokenRef:
+          type: string
+          maxLength: 120
+          minLength: 0
+        finalCartao:
+          type: string
+          pattern: ^\d{4}$
+        bandeira:
+          type: string
+          maxLength: 20
+          minLength: 0
+        cobrancaAutomatica:
+          type: boolean
+      required:
+        - tokenRef
+
+    CategoriaEntrada:
+      type: object
+      properties:
+        nome:
+          type: string
+          maxLength: 80
+          minLength: 0
+        tipo:
+          type: string
+          enum:
+            - RECEITA
+            - DESPESA
+        grupoDre:
+          type: string
+          enum:
+            - RECEITA_BRUTA
+            - DEDUCOES
+            - CUSTOS
+            - DESPESAS_OPERACIONAIS
+            - DESPESAS_ADMINISTRATIVAS
+            - DESPESAS_COMERCIAIS
+            - RECEITAS_FINANCEIRAS
+            - DESPESAS_FINANCEIRAS
+            - IMPOSTOS_SOBRE_LUCRO
+            - OUTRAS
+        contaContabil:
+          type: string
+          maxLength: 30
+          minLength: 0
+        ativa:
+          type: boolean
+      required:
+        - grupoDre
+        - nome
+        - tipo
+
+    CategoriaSaida:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        nome:
+          type: string
+        tipo:
+          type: string
+          enum:
+            - RECEITA
+            - DESPESA
+        grupoDre:
+          type: string
+          enum:
+            - RECEITA_BRUTA
+            - DEDUCOES
+            - CUSTOS
+            - DESPESAS_OPERACIONAIS
+            - DESPESAS_ADMINISTRATIVAS
+            - DESPESAS_COMERCIAIS
+            - RECEITAS_FINANCEIRAS
+            - DESPESAS_FINANCEIRAS
+            - IMPOSTOS_SOBRE_LUCRO
+            - OUTRAS
+        contaContabil:
+          type: string
+        ativa:
+          type: boolean
+
+    CentroCustoEntrada:
+      type: object
+      properties:
+        codigo:
+          type: string
+          maxLength: 20
+          minLength: 0
+        nome:
+          type: string
+          maxLength: 80
+          minLength: 0
+        ativo:
+          type: boolean
+      required:
+        - codigo
+        - nome
+
+    CentroCustoSaida:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        codigo:
+          type: string
+        nome:
+          type: string
+        ativo:
+          type: boolean
+
+    CobrancaDoCliente:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        descricao:
+          type: string
+        competencia:
+          type: string
+          format: date
+        vencimento:
+          type: string
+          format: date
+        valor:
+          type: number
+        valorPago:
+          type: number
+        saldo:
+          type: number
+        status:
+          type: string
+          enum:
+            - ABERTO
+            - AGENDADO
+            - PAGO
+            - ATRASADO
+            - CANCELADO
+            - ESTORNADO
+            - PARCIAL
+        diasAtraso:
+          type: integer
+        pagavel:
+          type: boolean
+        pagamentosPendentes:
+          type: array
+          items:
+            $ref: '#/components/schemas/PagamentoDoCliente'
+
+    ComissaoSaida:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        regraId:
+          type: string
+          format: uuid
+        regra:
+          type: string
+        beneficiarioTipo:
+          type: string
+          enum:
+            - VENDEDOR
+            - SDR
+            - PARCEIRO
+        beneficiarioId:
+          type: string
+          format: uuid
+        cobrancaId:
+          type: string
+          format: uuid
+        pagamentoId:
+          type: string
+          format: uuid
+        empresaId:
+          type: string
+          format: uuid
+        competencia:
+          type: string
+          format: date
+        baseCalculo:
+          type: number
+        percentual:
+          type: number
+        valor:
+          type: number
+        status:
+          type: string
+          enum:
+            - A_PAGAR
+            - LANCADA
+            - CANCELADA
+        contaPagarId:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+
+    ConciliacaoEntrada:
+      type: object
+      properties:
+        pagamentoId:
+          type: string
+          format: uuid
+        cobrancaId:
+          type: string
+          format: uuid
+        contaPagarId:
+          type: string
+          format: uuid
+        classificacao:
+          type: string
+          enum:
+            - PAGAMENTO_RECEBIDO
+            - PAGAMENTO_EFETUADO
+            - TRANSFERENCIA
+            - TARIFA
+            - JUROS
+            - ESTORNO
+            - OUTRO
+        categoriaId:
+          type: string
+          format: uuid
+
+    Configuracao:
+      type: object
+      properties:
+        encargosAutomaticos:
+          type: boolean
+        multaPercentual:
+          type: number
+          maximum: 20
+          minimum: 0
+        jurosMensalPercentual:
+          type: number
+          maximum: 20
+          minimum: 0
+        diasCarencia:
+          type: integer
+          maximum: 30
+          minimum: 0
+        conciliacaoToleranciaDias:
+          type: integer
+          maximum: 15
+          minimum: 0
+        alertaConsumoPercentual:
+          type: number
+          maximum: 500
+          minimum: 50
+      required:
+        - alertaConsumoPercentual
+        - jurosMensalPercentual
+        - multaPercentual
+
+    ConsumoEntrada:
+      type: object
+      properties:
+        servicoId:
+          type: string
+          format: uuid
+        competencia:
+          type: string
+          format: date
+        quantidade:
+          type: number
+        observacao:
+          type: string
+          maxLength: 300
+          minLength: 0
+      required:
+        - competencia
+        - quantidade
+        - servicoId
+
+    ConsumoIntegracao:
+      type: object
+      properties:
+        recorrenciaId:
+          type: string
+          format: uuid
+        contratoId:
+          type: string
+          format: uuid
+        servicoId:
+          type: string
+          format: uuid
+        competencia:
+          type: string
+          format: date
+        quantidade:
+          type: number
+      required:
+        - competencia
+        - quantidade
+        - servicoId
+
+    ConsumoSaida:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        recorrenciaId:
+          type: string
+          format: uuid
+        servicoId:
+          type: string
+          format: uuid
+        descricao:
+          type: string
+        unidade:
+          type: string
+        competencia:
+          type: string
+          format: date
+        quantidade:
+          type: number
+        permitido:
+          type: number
+        excedente:
+          type: number
+        valorExcedente:
+          type: number
+        percentualUso:
+          type: number
+        origem:
+          type: string
+        observacao:
+          type: string
+        cobrancaId:
+          type: string
+          format: uuid
+        alertadoEm:
+          type: string
+          format: date-time
+        sugestao:
+          type: string
+
+    ContaBancariaEntrada:
+      type: object
+      properties:
+        nome:
+          type: string
+          maxLength: 80
+          minLength: 0
+        bancoCodigo:
+          type: string
+          pattern: ^\d{3,5}$
+        agencia:
+          type: string
+          maxLength: 10
+          minLength: 0
+        numero:
+          type: string
+          maxLength: 20
+          minLength: 0
+        tipo:
+          type: string
+          enum:
+            - CORRENTE
+            - POUPANCA
+            - PAGAMENTO
+            - CAIXA
+        saldoInicial:
+          type: number
+        dataSaldoInicial:
+          type: string
+          format: date
+        contaContabil:
+          type: string
+          maxLength: 30
+          minLength: 0
+        padraoRecebimento:
+          type: boolean
+        ativa:
+          type: boolean
+      required:
+        - dataSaldoInicial
+        - nome
+        - tipo
+
+    ContaBancariaSaida:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        nome:
+          type: string
+        bancoCodigo:
+          type: string
+        agencia:
+          type: string
+        numero:
+          type: string
+        tipo:
+          type: string
+          enum:
+            - CORRENTE
+            - POUPANCA
+            - PAGAMENTO
+            - CAIXA
+        saldoInicial:
+          type: number
+        dataSaldoInicial:
+          type: string
+          format: date
+        contaContabil:
+          type: string
+        padraoRecebimento:
+          type: boolean
+        ativa:
+          type: boolean
+
+    DocumentoSaida:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        nomeArquivo:
+          type: string
+        tipoConteudo:
+          type: string
+        tamanhoBytes:
+          type: integer
+        sha256:
+          type: string
+        categoria:
+          type: string
+          enum:
+            - COMPROVANTE
+            - NOTA_FISCAL
+            - BOLETO
+            - EXTRATO
+            - CONTRATO
+            - RECIBO
+            - RELATORIO
+            - OUTRO
+        entidade:
+          type: string
+        registroId:
+          type: string
+          format: uuid
+        descricao:
+          type: string
+        createdBy:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+
+    Dre:
+      type: object
+      properties:
+        de:
+          type: string
+        ate:
+          type: string
+        regime:
+          type: string
+          enum:
+            - COMPETENCIA
+            - CAIXA
+        meses:
+          type: array
+          items:
+            type: string
+        linhas:
+          type: array
+          items:
+            $ref: '#/components/schemas/Linha'
+        receitaLiquida:
+          type: number
+        lucroBruto:
+          type: number
+        resultadoOperacional:
+          type: number
+        resultadoLiquido:
+          type: number
+        margemBruta:
+          type: number
+        margemLiquida:
+          type: number
+
+    Entrega:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        assinaturaId:
+          type: string
+          format: uuid
+        eventoId:
+          type: string
+          format: uuid
+        tipo:
+          type: string
+        status:
+          type: string
+        tentativas:
+          type: integer
+        ultimoStatusHttp:
+          type: integer
+        ultimoErro:
+          type: string
+        proximaTentativa:
+          type: string
+          format: date-time
+        entregueEm:
+          type: string
+          format: date-time
+        criadoEm:
+          type: string
+          format: date-time
+
+    EstornoEntrada:
+      type: object
+      properties:
+        valor:
+          type: number
+        motivo:
+          type: string
+          maxLength: 300
+          minLength: 0
+      required:
+        - motivo
+
+    EventoAssinavel:
+      type: object
+      properties:
+        tipo:
+          type: string
+        apelido:
+          type: string
+
+    ExtratoSaida:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        contaBancariaId:
+          type: string
+          format: uuid
+        nomeArquivo:
+          type: string
+        periodoInicio:
+          type: string
+          format: date
+        periodoFim:
+          type: string
+          format: date
+        saldoFinal:
+          type: number
+        lancamentos:
+          type: integer
+        novos:
+          type: integer
+        conciliadosAuto:
+          type: integer
+        documentoId:
+          type: string
+          format: uuid
+        createdBy:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+
+    Fechamento:
+      type: object
+      properties:
+        competencia:
+          type: string
+          format: date
+        beneficiarios:
+          type: integer
+        comissoes:
+          type: integer
+        total:
+          type: number
+        contasPagar:
+          type: array
+          items:
+            type: string
+            format: uuid
+
+    FechamentoSaida:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        competencia:
+          type: string
+          format: date
+        status:
+          type: string
+          enum:
+            - NAO_INICIADO
+            - EM_CONFERENCIA
+            - COM_PENDENCIA
+            - AGUARDANDO_DOCUMENTO
+            - PRONTO
+            - ENVIADO_PARA_CONTABILIDADE
+            - EM_ANALISE
+            - FINALIZADO
+        pendencias:
+          type: string
+        concluidos:
+          type: integer
+        total:
+          type: integer
+        itens:
+          type: array
+          items:
+            $ref: '#/components/schemas/ItemFechamento'
+        diagnostico:
+          type: object
+          additionalProperties: {}
+        enviadoEm:
+          type: string
+          format: date-time
+        enviadoPor:
+          type: string
+          format: uuid
+        finalizadoEm:
+          type: string
+          format: date-time
+        finalizadoPor:
+          type: string
+          format: uuid
+        pacoteDocumentoId:
+          type: string
+          format: uuid
+
+    Fluxo:
+      type: object
+      properties:
+        de:
+          type: string
+          format: date
+        ate:
+          type: string
+          format: date
+        agrupamento:
+          type: string
+          enum:
+            - DIA
+            - SEMANA
+            - MES
+        contaBancariaId:
+          type: string
+          format: uuid
+        saldoInicial:
+          type: number
+        periodos:
+          type: array
+          items:
+            $ref: '#/components/schemas/Periodo'
+        totalEntradasRealizadas:
+          type: number
+        totalSaidasRealizadas:
+          type: number
+        totalEntradasPrevistas:
+          type: number
+        totalSaidasPrevistas:
+          type: number
+        saldoFinal:
+          type: number
+        vencidoAReceber:
+          type: number
+        vencidoAPagar:
+          type: number
+        recorrenciasProjetadas:
+          type: number
+
+    Importacao:
+      type: object
+      properties:
+        extratoId:
+          type: string
+          format: uuid
+        documentoId:
+          type: string
+          format: uuid
+        nomeArquivo:
+          type: string
+        periodoInicio:
+          type: string
+          format: date
+        periodoFim:
+          type: string
+          format: date
+        saldoFinal:
+          type: number
+        lancamentos:
+          type: integer
+        novos:
+          type: integer
+        repetidos:
+          type: integer
+        conciliadosAutomaticamente:
+          type: integer
+        pendentes:
+          type: integer
+
+    Integracao:
+      type: object
+      properties:
+        codigo:
+          type: string
+        nome:
+          type: string
+        disponivel:
+          type: boolean
+        configurado:
+          type: boolean
+
+    ItemCobrancaSaida:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        tipo:
+          type: string
+        servicoId:
+          type: string
+          format: uuid
+        fabricante:
+          type: string
+        descricao:
+          type: string
+        quantidade:
+          type: number
+        unidade:
+          type: string
+        valorUnitario:
+          type: number
+        total:
+          type: number
+
+    ItemFechamento:
+      type: object
+      properties:
+        item:
+          type: string
+          enum:
+            - RECEITAS_CONFERIDAS
+            - DESPESAS_CONFERIDAS
+            - EXTRATOS_CONFERIDOS
+            - NOTAS_EMITIDAS
+            - NOTAS_RECEBIDAS
+            - COMPROVANTES
+            - COMISSOES
+            - IMPOSTOS
+            - LANCAMENTOS_CLASSIFICADOS
+            - DOCUMENTACAO_COMPLETA
+        ordem:
+          type: integer
+        concluido:
+          type: boolean
+        concluidoPor:
+          type: string
+          format: uuid
+        concluidoEm:
+          type: string
+          format: date-time
+        observacao:
+          type: string
+        verificacao:
+          type: string
+
+    ItemFechamentoEntrada:
+      type: object
+      properties:
+        concluido:
+          type: boolean
+        observacao:
+          type: string
+      required:
+        - concluido
+
+    Lancamento:
+      type: object
+      properties:
+        data:
+          type: string
+          format: date
+        tipo:
+          type: string
+        contaDebito:
+          type: string
+        contaCredito:
+          type: string
+        valor:
+          type: number
+        historico:
+          type: string
+        documento:
+          type: string
+        participante:
+          type: string
+        categoria:
+          type: string
+        centroCusto:
+          type: string
+        origemId:
+          type: string
+          format: uuid
+        origem:
+          type: string
+        movimentoBancario:
+          type: number
+
+    Linha:
+      type: object
+      properties:
+        codigo:
+          type: string
+        titulo:
+          type: string
+        tipo:
+          type: string
+        valores:
+          type: array
+          items:
+            type: number
+        total:
+          type: number
+        percentualDaReceita:
+          type: number
+
+    NotaEntrada:
+      type: object
+      properties:
+        tipo:
+          type: string
+          enum:
+            - EMITIDA
+            - RECEBIDA
+        modelo:
+          type: string
+          enum:
+            - NFSE
+            - NFE
+            - NFCE
+            - OUTRO
+        numero:
+          type: string
+          maxLength: 20
+          minLength: 0
+        serie:
+          type: string
+          maxLength: 5
+          minLength: 0
+        chaveAcesso:
+          type: string
+          pattern: ^\d{44}$|^$
+        dataEmissao:
+          type: string
+          format: date
+        competencia:
+          type: string
+          format: date
+        valor:
+          type: number
+        valorImpostos:
+          type: number
+        empresaId:
+          type: string
+          format: uuid
+        participanteNome:
+          type: string
+          maxLength: 150
+          minLength: 0
+        participanteDocumento:
+          type: string
+          maxLength: 18
+          minLength: 0
+        cobrancaId:
+          type: string
+          format: uuid
+        contaPagarId:
+          type: string
+          format: uuid
+        documentoId:
+          type: string
+          format: uuid
+        observacao:
+          type: string
+          maxLength: 300
+          minLength: 0
+      required:
+        - dataEmissao
+        - numero
+        - tipo
+        - valor
+
+    NotaSaida:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        tipo:
+          type: string
+          enum:
+            - EMITIDA
+            - RECEBIDA
+        modelo:
+          type: string
+          enum:
+            - NFSE
+            - NFE
+            - NFCE
+            - OUTRO
+        numero:
+          type: string
+        serie:
+          type: string
+        chaveAcesso:
+          type: string
+        dataEmissao:
+          type: string
+          format: date
+        competencia:
+          type: string
+          format: date
+        valor:
+          type: number
+        valorImpostos:
+          type: number
+        empresaId:
+          type: string
+          format: uuid
+        participanteNome:
+          type: string
+        participanteDocumento:
+          type: string
+        cobrancaId:
+          type: string
+          format: uuid
+        contaPagarId:
+          type: string
+          format: uuid
+        documentoId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+            - AUTORIZADA
+            - CANCELADA
+        observacao:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+
+    PagamentoDoCliente:
+      type: object
+      properties:
+        pagamentoId:
+          type: string
+          format: uuid
+        meio:
+          type: string
+          enum:
+            - PIX
+            - BOLETO
+            - CARTAO
+            - TRANSFERENCIA
+        status:
+          type: string
+          enum:
+            - PENDENTE
+            - PROCESSANDO
+            - CONFIRMADO
+            - ESTORNADO
+            - FALHOU
+            - EXPIRADO
+        valor:
+          type: number
+        pixCopiaCola:
+          type: string
+        pixQrCode:
+          type: string
+        boletoUrl:
+          type: string
+        boletoLinhaDigitavel:
+          type: string
+        linkPagamento:
+          type: string
+        expiraEm:
+          type: string
+          format: date-time
+
+    Periodo:
+      type: object
+      properties:
+        periodo:
+          type: string
+        inicio:
+          type: string
+          format: date
+        fim:
+          type: string
+          format: date
+        entradasRealizadas:
+          type: number
+        saidasRealizadas:
+          type: number
+        entradasPrevistas:
+          type: number
+        saidasPrevistas:
+          type: number
+        saldoDoPeriodo:
+          type: number
+        saldoAcumulado:
+          type: number
+
+    Portal:
+      type: object
+      properties:
+        empresaId:
+          type: string
+          format: uuid
+        acessoExpiraEm:
+          type: string
+          format: date-time
+        totalEmAberto:
+          type: number
+        cobrancas:
+          type: array
+          items:
+            $ref: '#/components/schemas/CobrancaDoCliente'
+
+    ReajusteEntrada:
+      type: object
+      properties:
+        indice:
+          type: string
+          enum:
+            - IPCA
+            - IGPM
+            - PERCENTUAL_FIXO
+            - OUTRO
+        percentual:
+          type: number
+          maximum: 100
+          minimum: -99.9999
+        competenciaAplicacao:
+          type: string
+          format: date
+        observacao:
+          type: string
+          maxLength: 300
+          minLength: 0
+      required:
+        - indice
+        - percentual
+
+    ReajusteSaida:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        recorrenciaId:
+          type: string
+          format: uuid
+        indice:
+          type: string
+          enum:
+            - IPCA
+            - IGPM
+            - PERCENTUAL_FIXO
+            - OUTRO
+        percentual:
+          type: number
+        competenciaAplicacao:
+          type: string
+          format: date
+        valorAnterior:
+          type: number
+        valorNovo:
+          type: number
+        observacao:
+          type: string
+        createdBy:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+
+    RegraComissao:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        nome:
+          type: string
+        beneficiarioTipo:
+          type: string
+          enum:
+            - VENDEDOR
+            - SDR
+            - PARCEIRO
+        beneficiarioId:
+          type: string
+          format: uuid
+        servicoId:
+          type: string
+          format: uuid
+        fabricante:
+          type: string
+        base:
+          type: string
+          enum:
+            - FIXA
+            - PERCENTUAL
+            - SOBRE_PRIMEIRA_MENSALIDADE
+            - SOBRE_MRR
+            - SOBRE_MARGEM
+            - RECORRENTE
+        valor:
+          type: number
+        mesesRecorrencia:
+          type: integer
+        prioridade:
+          type: integer
+        ativa:
+          type: boolean
+        vigenciaInicio:
+          type: string
+          format: date
+        vigenciaFim:
+          type: string
+          format: date
+
+    RegraComissaoEntrada:
+      type: object
+      properties:
+        nome:
+          type: string
+          maxLength: 120
+          minLength: 0
+        beneficiarioTipo:
+          type: string
+          enum:
+            - VENDEDOR
+            - SDR
+            - PARCEIRO
+        beneficiarioId:
+          type: string
+          format: uuid
+        servicoId:
+          type: string
+          format: uuid
+        fabricante:
+          type: string
+          maxLength: 80
+          minLength: 0
+        base:
+          type: string
+          enum:
+            - FIXA
+            - PERCENTUAL
+            - SOBRE_PRIMEIRA_MENSALIDADE
+            - SOBRE_MRR
+            - SOBRE_MARGEM
+            - RECORRENTE
+        valor:
+          type: number
+        mesesRecorrencia:
+          type: integer
+          maximum: 120
+          minimum: 1
+        prioridade:
+          type: integer
+          maximum: 9999
+          minimum: 0
+        ativa:
+          type: boolean
+        vigenciaInicio:
+          type: string
+          format: date
+        vigenciaFim:
+          type: string
+          format: date
+      required:
+        - base
+        - beneficiarioTipo
+        - nome
+        - valor
+
+    ResumoConta:
+      type: object
+      properties:
+        contaBancariaId:
+          type: string
+          format: uuid
+        conta:
+          type: string
+        pendentes:
+          type: integer
+        conciliadas:
+          type: integer
+        ignoradas:
+          type: integer
+        saldoPeloExtrato:
+          type: number
+        saldoPeloSistema:
+          type: number
+        diferenca:
+          type: number
+        ultimoExtrato:
+          type: string
+          format: date
+
+    StatusEntrada:
+      type: object
+      properties:
+        status:
+          type: string
+          enum:
+            - NAO_INICIADO
+            - EM_CONFERENCIA
+            - COM_PENDENCIA
+            - AGUARDANDO_DOCUMENTO
+            - PRONTO
+            - ENVIADO_PARA_CONTABILIDADE
+            - EM_ANALISE
+            - FINALIZADO
+        pendencias:
+          type: string
+      required:
+        - status
+
+    Sugestoes:
+      type: object
+      properties:
+        transacaoId:
+          type: string
+          format: uuid
+        classificacaoSugerida:
+          type: string
+          enum:
+            - PAGAMENTO_RECEBIDO
+            - PAGAMENTO_EFETUADO
+            - TRANSFERENCIA
+            - TARIFA
+            - JUROS
+            - ESTORNO
+            - OUTRO
+        candidatos:
+          type: array
+          items:
+            $ref: '#/components/schemas/Candidato'
+
+    TransacaoEntrada:
+      type: object
+      properties:
+        contaBancariaId:
+          type: string
+          format: uuid
+        identificador:
+          type: string
+          maxLength: 120
+          minLength: 0
+        data:
+          type: string
+          format: date
+        valor:
+          type: number
+        descricao:
+          type: string
+          maxLength: 300
+          minLength: 0
+        documento:
+          type: string
+          maxLength: 60
+          minLength: 0
+      required:
+        - contaBancariaId
+        - data
+        - valor
+
+    TransacaoSaida:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        contaBancariaId:
+          type: string
+          format: uuid
+        extratoId:
+          type: string
+          format: uuid
+        identificador:
+          type: string
+        data:
+          type: string
+          format: date
+        valor:
+          type: number
+        descricao:
+          type: string
+        documento:
+          type: string
+        classificacao:
+          type: string
+          enum:
+            - PAGAMENTO_RECEBIDO
+            - PAGAMENTO_EFETUADO
+            - TRANSFERENCIA
+            - TARIFA
+            - JUROS
+            - ESTORNO
+            - OUTRO
+        status:
+          type: string
+          enum:
+            - PENDENTE
+            - CONCILIADA
+            - IGNORADA
+        modo:
+          type: string
+          enum:
+            - AUTOMATICA
+            - MANUAL
+        pagamentoId:
+          type: string
+          format: uuid
+        contaPagarId:
+          type: string
+          format: uuid
+        categoriaId:
+          type: string
+          format: uuid
+        conciliadoPor:
+          type: string
+          format: uuid
+        conciliadoEm:
+          type: string
+          format: date-time

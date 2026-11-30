@@ -267,6 +267,8 @@ services:
       SVC_CLIENT_SECRET: ${SVC_FINANCEIRO_SEGREDO}
       CRM_BASE_URL: http://crm:8082                       # contatos da empresa para a régua (§9.2)
       PROVEDOR_WEBHOOK_SEGREDO: ${FINANCEIRO_WEBHOOK_SEGREDO}  # assinatura do webhook do provedor simulado
+      FINANCEIRO_CHAVE_CRIPTOGRAFIA: ${FINANCEIRO_CHAVE_CRIPTOGRAFIA}  # segredos no banco, AES-256-GCM (obrigatória)
+      PORTAL_URL_BASE: ${PLATAFORMA_URL:-http://localhost:8080}/modulos/financeiro/portal  # link do portal do cliente (§46)
 
   financeiro-front:
     <<: *servico
