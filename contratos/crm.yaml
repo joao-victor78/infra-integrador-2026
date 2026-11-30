@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: CRM
-  version: 0.5.0
+  version: 0.5.1
   summary: Contrato do módulo CRM — dono de empresas, contatos e unidades para todo o sistema.
   description: |
     Cobre os endpoints de Empresas e Contatos fechados no Contrato de Integração §10, já
@@ -890,9 +890,10 @@ paths:
       operationId: ganharOportunidade
       summary: Marcar como ganha
       description: |
-        Exige `crm.oportunidade.editar`. Registra `fechadaEm`, tira a oportunidade do Kanban
-        e publica `crm.oportunidade.ganha` depois do commit — é o aviso para Contratos e
-        Financeiro. Oportunidade já fechada responde 409 (`OPORTUNIDADE_FECHADA`).
+        Exige `crm.oportunidade.editar`. Registra `fechadaEm`, tira a oportunidade do Kanban,
+        passa a empresa a `cliente_ativo` (o que a tira da prospecção) e publica
+        `crm.oportunidade.ganha` depois do commit — é o aviso para Contratos e Financeiro.
+        Oportunidade já fechada responde 409 (`OPORTUNIDADE_FECHADA`).
       responses:
         '200':
           description: Oportunidade ganha
@@ -919,7 +920,8 @@ paths:
       operationId: perderOportunidade
       summary: Marcar como perdida, com o motivo
       description: |
-        Exige `crm.oportunidade.editar`. O motivo é obrigatório (RF-CRM-04). Registra
+        Exige `crm.oportunidade.editar`. O motivo é obrigatório (RF-CRM-04) e também é
+        registrado como objeção da oportunidade, entrando em `/objecoes/frequentes`. Registra
         `fechadaEm` e tira a oportunidade do Kanban. Oportunidade já fechada responde 409
         (`OPORTUNIDADE_FECHADA`).
       requestBody:
